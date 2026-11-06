@@ -1,0 +1,24 @@
+# GitHub выключает расписание в открытом репозитории, где 60 дней не было
+# ни одной правки. Раз в месяц — пустая отметка, чтобы сторож не уснул.
+name: Сторож не спит
+
+on:
+  schedule:
+    - cron: '17 6 1 * *'
+  workflow_dispatch: {}
+
+permissions:
+  contents: write
+
+jobs:
+  keepalive:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          git config user.name "storozh"
+          git config user.email "storozh@users.noreply.github.com"
+          date -u +%F > last-alive.txt
+          git add last-alive.txt
+          git commit -m "Сторож на посту $(date -u +%F)"
+          git push

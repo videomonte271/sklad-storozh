@@ -1,0 +1,129 @@
+# Сторож В.А.Н.Склада (06.11.2026).
+#
+# Сервер склада сам не может писать в Telegram — хостинг закрыл дорогу.
+# Поэтому каждые 10 минут отсюда, с GitHub:
+#   * открываем сайт, как клиент: не открылся — беда (сервер или программа);
+#   * забираем тревоги сервера (/api/watch по секретному ключу): не сделалась
+#     копия, кончается место, не продлился сертификат;
+#   * смотрим «пульсы»: давно не было копии базы, замолчал сторож на сервере.
+# О новой беде — сообщение в Telegram, пока не починилось — напоминание раз
+# в 3 часа, починилось — ещё одно. Пока всё хорошо — тишина.
+#
+# Что уже сообщили, помним в кэше GitHub (файл state).
+# Секреты репозитория: TG_BOT_TOKEN, TG_CHAT_ID, WATCH_KEY.
+name: Сторож склада
+
+on:
+  schedule:
+    - cron: '*/10 * * * *'
+  workflow_dispatch:
+    inputs:
+      hello:
+        description: 'Прислать «сторож на посту» (проверка связи)'
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: storozh
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Что сообщали раньше
+        uses: actions/cache/restore@v4
+        with:
+          path: state
+          key: storozh-state-${{ github.run_id }}
+          restore-keys: storozh-state-
+
+      - name: Проверка
+        env:
+          TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
+          TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
+          WATCH_KEY: ${{ secrets.WATCH_KEY }}
+          HELLO: ${{ inputs.hello }}
+        run: |
+          set -u
+          SITE=https://av-sklad.ru
+          send() {
+            curl -fsS -m 15 --retry 3 -o /dev/null \
+              --data-urlencode "chat_id=$TG_CHAT_ID" --data-urlencode "text=$1" \
+              "https://api.telegram.org/bot$TG_BOT_TOKEN/sendMessage" || echo "Telegram не принял сообщение"
+          }
+          label() {
+            case "$1" in
+              site)    echo "сайт av-sklad.ru открывается" ;;
+              backup)  echo "копии базы делаются" ;;
+              stale-backup) echo "копии базы свежие" ;;
+              stale-watch)  echo "сторож на сервере работает" ;;
+              disk)    echo "место на диске сервера есть" ;;
+              cert)    echo "сертификат https продлён" ;;
+              *)       echo "тревога «$1» снята" ;;
+            esac
+          }
+
+          if [ "${HELLO:-false}" = true ]; then
+            send "✅ В.А.Н.Склад: сторож на посту. Проверяю сайт, копии базы, диск и сертификат каждые 10 минут. Пишу сюда только если что-то сломалось — и когда починилось."
+          fi
+
+          # --- Что сейчас не так: строки «ключ<TAB>текст» -----------------
+          : > now
+          report=""
+          for i in 1 2 3; do
+            report=$(curl -fsS -m 20 -H "X-Watch-Key: $WATCH_KEY" "$SITE/api/watch") && break
+            report=""
+            sleep 20
+          done
+
+          if [ -z "$report" ]; then
+            printf 'site\tсайт av-sklad.ru не открывается уже несколько минут — склад и кабинеты клиентов недоступны. Возможно, сервер упал целиком. Напиши Claude: «склад не отвечает»\n' >> now
+          else
+            # Русские имена полей jq понимает только в скобках: .["…"]
+            echo "$report" | jq -r '.["тревоги"][] | [.["ключ"], .["текст"]] | @tsv' >> now
+            backup=$(echo "$report" | jq -r '.["последняя_копия_минут_назад"] // "null"')
+            watch=$(echo "$report" | jq -r '.["сторож_минут_назад"] // "null"')
+            # Копии в 3:30, 13:30, 18:30 — самый длинный перерыв 10 часов
+            if [ "$backup" = null ] || [ "$backup" -gt 720 ]; then
+              printf 'stale-backup\tкопий базы не было больше 12 часов — расписание копий на сервере не работает. Напиши Claude: «копия склада не сделалась»\n' >> now
+            fi
+            if [ "$watch" = null ] || [ "$watch" -gt 30 ]; then
+              printf 'stale-watch\tсторож на сервере не отмечался больше 30 минут — он сам перестал работать. Напиши Claude\n' >> now
+            fi
+          fi
+          echo "Сейчас тревог: $(wc -l < now)"; cut -f1 now
+
+          # --- Сравнить с тем, что уже сообщали: строки «ключ<TAB>когда» ---
+          touch state
+          nowts=$(date +%s)
+          : > newstate
+          while IFS=$'\t' read -r key text; do
+            [ -n "$key" ] || continue
+            was=$(awk -F'\t' -v k="$key" '$1==k {print $2}' state)
+            if [ -z "$was" ]; then
+              send "🚨 В.А.Н.Склад: $text"; printf '%s\t%s\n' "$key" "$nowts" >> newstate
+            elif [ $((nowts - was)) -ge 10800 ]; then
+              send "🚨 В.А.Н.Склад (всё ещё): $text"; printf '%s\t%s\n' "$key" "$nowts" >> newstate
+            else
+              printf '%s\t%s\n' "$key" "$was" >> newstate
+            fi
+          done < now
+          while IFS=$'\t' read -r key when; do
+            [ -n "$key" ] || continue
+            if ! cut -f1 now | grep -qx "$key"; then
+              send "✅ В.А.Н.Склад: снова в порядке — $(label "$key")"
+            fi
+          done < state
+          mv newstate state
+
+      - name: Запомнить
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: state
+          key: storozh-state-${{ github.run_id }}
